@@ -377,3 +377,367 @@ CREATE TRIGGER trg_log_budget_changes
 -- CALL sp_record_attendance('STU001', 1, 'Present');
 -- CALL sp_update_budget_spent('CLUB001', 500.00);
 -- SELECT * FROM budget_audit;
+
+
+-- ============================================================
+--  CHAPTER 8 COMPLETION ADD-ON
+--  Covers the slide concepts not demonstrated above:
+--  aggregate/security views, view grants, %TYPE variables, loops,
+--  statement-level triggers, DELETE triggers, OLD/NEW usage,
+--  same-table BEFORE triggers, and related-table AFTER triggers.
+-- ============================================================
+
+-- Extra support tables for trigger demonstrations.
+CREATE TABLE IF NOT EXISTS advanced_audit_log (
+    audit_id        SERIAL PRIMARY KEY,
+    table_name      VARCHAR(50) NOT NULL,
+    trigger_name    VARCHAR(80) NOT NULL,
+    event_type      VARCHAR(20) NOT NULL,
+    trigger_timing  VARCHAR(20) NOT NULL,
+    trigger_level   VARCHAR(20) NOT NULL,
+    old_key         VARCHAR(100),
+    new_key         VARCHAR(100),
+    changed_by      VARCHAR(100) DEFAULT CURRENT_USER,
+    changed_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    details         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS budget_alert (
+    alert_id        SERIAL PRIMARY KEY,
+    club_id         VARCHAR(20),
+    budget_year     INT,
+    alert_message   TEXT,
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    resolved        BOOLEAN DEFAULT FALSE
+);
+
+CREATE TABLE IF NOT EXISTS monthly_close_control (
+    control_id      INT PRIMARY KEY DEFAULT 1,
+    block_updates   BOOLEAN NOT NULL DEFAULT FALSE,
+    note            TEXT,
+    CONSTRAINT one_monthly_close_row CHECK (control_id = 1)
+);
+
+INSERT INTO monthly_close_control (control_id, block_updates, note)
+VALUES (1, FALSE, 'Set block_updates to TRUE to demonstrate the statement-level update trigger.')
+ON CONFLICT (control_id) DO NOTHING;
+
+ALTER TABLE budget
+    ADD COLUMN IF NOT EXISTS budget_status VARCHAR(20) DEFAULT 'OK';
+
+
+-- Aggregate/computed-column view.
+DROP VIEW IF EXISTS v_club_activity_summary;
+CREATE VIEW v_club_activity_summary AS
+SELECT
+    c.club_id,
+    c.club_name,
+    COUNT(DISTINCT m.memb_id) FILTER (WHERE m.memb_status = 'Active') AS active_members,
+    COUNT(DISTINCT e.event_id) AS total_events,
+    COALESCE(SUM(DISTINCT sp.spons_amount), 0) AS total_sponsorship,
+    COALESCE(MAX(b.budget_allocated), 0) AS latest_budget_allocated,
+    COALESCE(MAX(b.budget_spent), 0) AS latest_budget_spent,
+    COALESCE(MAX(b.budget_allocated), 0) - COALESCE(MAX(b.budget_spent), 0) AS budget_remaining
+FROM club c
+LEFT JOIN membership m ON m.club_id = c.club_id
+LEFT JOIN event e ON e.club_id = c.club_id
+LEFT JOIN sponsorship sp ON sp.club_id = c.club_id
+LEFT JOIN budget b ON b.club_id = c.club_id
+GROUP BY c.club_id, c.club_name;
+
+
+-- Security view: row/column restriction plus SELECT grant on the view.
+DROP VIEW IF EXISTS v_active_student_directory;
+CREATE VIEW v_active_student_directory AS
+SELECT DISTINCT
+    s.stu_id,
+    s.stu_fname || ' ' || s.stu_lname AS student_name,
+    s.stu_email,
+    s.stu_major
+FROM student s
+JOIN membership m ON m.stu_id = s.stu_id
+WHERE m.memb_status = 'Active';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'clubsphere_readonly') THEN
+        CREATE ROLE clubsphere_readonly;
+    END IF;
+END;
+$$;
+
+GRANT SELECT ON v_active_student_directory TO clubsphere_readonly;
+
+
+-- Aggregate function similar to the invoice-total practice problem.
+DROP FUNCTION IF EXISTS fn_total_sponsorship_amount(VARCHAR);
+CREATE OR REPLACE FUNCTION fn_total_sponsorship_amount(p_club_id VARCHAR)
+RETURNS NUMERIC AS $$
+DECLARE
+    v_total sponsorship.spons_amount%TYPE;
+BEGIN
+    SELECT COALESCE(SUM(spons_amount), 0)
+    INTO   v_total
+    FROM   sponsorship
+    WHERE  club_id = p_club_id;
+
+    RETURN v_total;
+END;
+$$ LANGUAGE plpgsql;
+
+
+-- Function demonstrating %TYPE, SELECT INTO, IF, FOR loop, := assignment, RETURN.
+DROP FUNCTION IF EXISTS fn_get_club_activity_summary(VARCHAR);
+CREATE OR REPLACE FUNCTION fn_get_club_activity_summary(p_club_id VARCHAR)
+RETURNS TEXT AS $$
+DECLARE
+    v_club_name club.club_name%TYPE;
+    v_event_count INT := 0;
+    v_summary TEXT := '';
+    v_event RECORD;
+BEGIN
+    SELECT club_name
+    INTO   v_club_name
+    FROM   club
+    WHERE  club_id = p_club_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Club % does not exist.', p_club_id;
+    END IF;
+
+    FOR v_event IN
+        SELECT event_name, event_status
+        FROM event
+        WHERE club_id = p_club_id
+        ORDER BY event_date
+    LOOP
+        v_event_count := v_event_count + 1;
+        v_summary := v_summary || v_event.event_name || ' [' || v_event.event_status || ']; ';
+    END LOOP;
+
+    IF v_event_count = 0 THEN
+        RETURN v_club_name || ' has no events yet.';
+    END IF;
+
+    RETURN v_club_name || ' has ' || v_event_count || ' event(s): ' || v_summary;
+END;
+$$ LANGUAGE plpgsql;
+
+
+-- Procedure that updates a related table after a sponsorship transaction.
+DROP PROCEDURE IF EXISTS sp_apply_sponsorship_to_budget(INT);
+CREATE OR REPLACE PROCEDURE sp_apply_sponsorship_to_budget(
+    p_sponsor_record_id INT
+)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_club_id sponsorship.club_id%TYPE;
+    v_amount sponsorship.spons_amount%TYPE;
+    v_budget_id budget.budget_id%TYPE;
+BEGIN
+    SELECT club_id, spons_amount
+    INTO   v_club_id, v_amount
+    FROM   sponsorship
+    WHERE  sponsor_record_id = p_sponsor_record_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Sponsorship record % does not exist.', p_sponsor_record_id;
+    END IF;
+
+    SELECT budget_id
+    INTO   v_budget_id
+    FROM   budget
+    WHERE  club_id = v_club_id
+    ORDER  BY budget_year DESC
+    LIMIT  1;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'No budget exists for club %.', v_club_id;
+    END IF;
+
+    UPDATE budget
+    SET    budget_allocated = budget_allocated + v_amount
+    WHERE  budget_id = v_budget_id;
+
+    RAISE NOTICE 'Applied sponsorship % to club % budget.', p_sponsor_record_id, v_club_id;
+END;
+$$;
+
+
+-- BEFORE INSERT/UPDATE row trigger: validates and modifies NEW in the same table.
+DROP FUNCTION IF EXISTS fn_trg_set_budget_status() CASCADE;
+CREATE OR REPLACE FUNCTION fn_trg_set_budget_status()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.budget_allocated IS NULL OR NEW.budget_allocated < 0 THEN
+        RAISE EXCEPTION 'Budget allocated must be zero or greater.';
+    END IF;
+
+    IF NEW.budget_spent IS NULL OR NEW.budget_spent < 0 THEN
+        RAISE EXCEPTION 'Budget spent must be zero or greater.';
+    END IF;
+
+    IF NEW.budget_spent > NEW.budget_allocated THEN
+        NEW.budget_status := 'OVER';
+    ELSIF NEW.budget_spent >= (NEW.budget_allocated * 0.80) THEN
+        NEW.budget_status := 'WATCH';
+    ELSE
+        NEW.budget_status := 'OK';
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_set_budget_status ON budget;
+CREATE TRIGGER trg_set_budget_status
+    BEFORE INSERT OR UPDATE ON budget
+    FOR EACH ROW
+    EXECUTE FUNCTION fn_trg_set_budget_status();
+
+
+-- AFTER UPDATE row trigger: writes to a different table.
+DROP FUNCTION IF EXISTS fn_trg_budget_alert_after_update() CASCADE;
+CREATE OR REPLACE FUNCTION fn_trg_budget_alert_after_update()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.budget_status IN ('WATCH', 'OVER')
+       AND OLD.budget_status IS DISTINCT FROM NEW.budget_status THEN
+        INSERT INTO budget_alert (club_id, budget_year, alert_message)
+        VALUES (
+            NEW.club_id,
+            NEW.budget_year,
+            'Budget status changed from ' || COALESCE(OLD.budget_status, 'NULL') ||
+            ' to ' || NEW.budget_status || '.'
+        );
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_budget_alert_after_update ON budget;
+CREATE TRIGGER trg_budget_alert_after_update
+    AFTER UPDATE ON budget
+    FOR EACH ROW
+    EXECUTE FUNCTION fn_trg_budget_alert_after_update();
+
+
+-- AFTER DELETE row trigger: demonstrates DELETE and OLD values.
+DROP FUNCTION IF EXISTS fn_trg_membership_delete_audit() CASCADE;
+CREATE OR REPLACE FUNCTION fn_trg_membership_delete_audit()
+RETURNS TRIGGER AS $$
+BEGIN
+    INSERT INTO advanced_audit_log (
+        table_name, trigger_name, event_type, trigger_timing, trigger_level,
+        old_key, details
+    )
+    VALUES (
+        'membership',
+        'trg_membership_delete_audit',
+        'DELETE',
+        'AFTER',
+        'ROW',
+        OLD.memb_id::TEXT,
+        'Deleted membership for student ' || OLD.stu_id || ' in club ' || OLD.club_id
+    );
+
+    RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_membership_delete_audit ON membership;
+CREATE TRIGGER trg_membership_delete_audit
+    AFTER DELETE ON membership
+    FOR EACH ROW
+    EXECUTE FUNCTION fn_trg_membership_delete_audit();
+
+
+-- BEFORE UPDATE statement trigger: fires once per statement and can block updates.
+DROP FUNCTION IF EXISTS fn_trg_student_statement_update_guard() CASCADE;
+CREATE OR REPLACE FUNCTION fn_trg_student_statement_update_guard()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_block_updates BOOLEAN;
+BEGIN
+    SELECT block_updates
+    INTO   v_block_updates
+    FROM   monthly_close_control
+    WHERE  control_id = 1;
+
+    IF COALESCE(v_block_updates, FALSE)
+       OR EXTRACT(DAY FROM CURRENT_DATE) BETWEEN 28 AND 31 THEN
+        RAISE EXCEPTION 'Student updates are blocked during the monthly close window.';
+    END IF;
+
+    INSERT INTO advanced_audit_log (
+        table_name, trigger_name, event_type, trigger_timing, trigger_level, details
+    )
+    VALUES (
+        'student',
+        'trg_student_statement_update_guard',
+        'UPDATE',
+        'BEFORE',
+        'STATEMENT',
+        'Statement-level trigger fired once for the UPDATE statement.'
+    );
+
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_student_statement_update_guard ON student;
+CREATE TRIGGER trg_student_statement_update_guard
+    BEFORE UPDATE ON student
+    FOR EACH STATEMENT
+    EXECUTE FUNCTION fn_trg_student_statement_update_guard();
+
+
+-- AFTER INSERT row trigger: updates a related table using NEW values.
+DROP FUNCTION IF EXISTS fn_trg_sponsorship_after_insert_budget() CASCADE;
+CREATE OR REPLACE FUNCTION fn_trg_sponsorship_after_insert_budget()
+RETURNS TRIGGER AS $$
+BEGIN
+    UPDATE budget
+    SET    budget_allocated = budget_allocated + NEW.spons_amount
+    WHERE  budget_id = (
+        SELECT budget_id
+        FROM budget
+        WHERE club_id = NEW.club_id
+        ORDER BY budget_year DESC
+        LIMIT 1
+    );
+
+    INSERT INTO advanced_audit_log (
+        table_name, trigger_name, event_type, trigger_timing, trigger_level,
+        new_key, details
+    )
+    VALUES (
+        'sponsorship',
+        'trg_sponsorship_after_insert_budget',
+        'INSERT',
+        'AFTER',
+        'ROW',
+        NEW.sponsor_record_id::TEXT,
+        'Applied sponsorship amount ' || NEW.spons_amount || ' to club ' || NEW.club_id || ' budget.'
+    );
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_sponsorship_after_insert_budget ON sponsorship;
+CREATE TRIGGER trg_sponsorship_after_insert_budget
+    AFTER INSERT ON sponsorship
+    FOR EACH ROW
+    EXECUTE FUNCTION fn_trg_sponsorship_after_insert_budget();
+
+
+-- Extra verification queries:
+-- SELECT * FROM v_club_activity_summary;
+-- SELECT * FROM v_active_student_directory;
+-- SELECT fn_total_sponsorship_amount('C001');
+-- SELECT fn_get_club_activity_summary('C001');
+-- CALL sp_apply_sponsorship_to_budget(1);
+-- SELECT * FROM advanced_audit_log;
+-- SELECT * FROM budget_alert;
